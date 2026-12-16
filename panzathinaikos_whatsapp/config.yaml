@@ -1,0 +1,35 @@
+name: Panzathinaikos WhatsApp
+description: Crea sondaggi WhatsApp nativi nei gruppi Terni League e Copa Facil
+version: "1.0.1"
+slug: panzathinaikos_whatsapp
+url: https://github.com/fest7/panzathinaikos-whatsapp-addon
+image: ghcr.io/fest7/panzathinaikos-whatsapp-{arch}
+arch:
+  - aarch64
+startup: application
+boot: auto
+init: false
+ingress: true
+ingress_port: 3217
+panel_icon: mdi:whatsapp
+panel_title: Panzathinaikos WhatsApp
+ports:
+  3217/tcp: 3217
+ports_description:
+  3217/tcp: API locale protetta da firma HMAC
+options:
+  phone_number: ""
+  terni_league_invite_code: ""
+  copa_facil_invite_code: ""
+  api_secret: ""
+  poll_option_1: "Ci sono"
+  poll_option_2: "Non ci sono"
+  poll_option_3: "In dubbio"
+schema:
+  phone_number: str
+  terni_league_invite_code: password
+  copa_facil_invite_code: password
+  api_secret: password
+  poll_option_1: str
+  poll_option_2: str
+  poll_option_3: str?
