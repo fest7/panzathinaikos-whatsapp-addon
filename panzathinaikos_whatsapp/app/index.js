@@ -1,0 +1,234 @@
+const fs = require('fs');
+const path = require('path');
+const http = require('http');
+const crypto = require('crypto');
+const { Client, LocalAuth, Poll } = require('whatsapp-web.js');
+
+const dataDir = process.env.DATA_DIR || '/data';
+const optionsPath = path.join(dataDir, 'options.json');
+const groupsPath = path.join(dataDir, 'groups.json');
+const sentPath = path.join(dataDir, 'sent.json');
+fs.mkdirSync(dataDir, { recursive: true });
+
+const options = JSON.parse(fs.readFileSync(optionsPath, 'utf8'));
+const inviteCodes = {
+  'terni-league': options.terni_league_invite_code,
+  'copa-facil': options.copa_facil_invite_code,
+};
+const pollOptions = [options.poll_option_1, options.poll_option_2, options.poll_option_3].filter(Boolean);
+
+function readJson(file, fallback) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return fallback; }
+}
+function writeJson(file, value) {
+  fs.writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
+}
+function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (c) => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;',
+  }[c]));
+}
+
+let status = 'starting';
+let pairingCode = null;
+let lastError = null;
+let groups = readJson(groupsPath, {});
+
+const client = new Client({
+  authStrategy: new LocalAuth({
+    clientId: 'panzathinaikos',
+    dataPath: path.join(dataDir, 'wwebjs_auth'),
+  }),
+  pairWithPhoneNumber: {
+    phoneNumber: String(options.phone_number || '').replace(/\D/g, ''),
+    showNotification: true,
+    intervalMs: 180000,
+  },
+  authTimeoutMs: 120000,
+  userAgent: 'Mozilla/5.0 (X11; Linux aarch64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+  puppeteer: {
+    headless: true,
+    protocolTimeout: 180000,
+    executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
+    args: ['--no-sandbox', '--disable-dev-shm-usage'],
+  },
+});
+
+function extractGroupId(info) {
+  if (!info || typeof info !== 'object') return null;
+  const candidates = [
+    info.id?._serialized,
+    info.id?.user ? `${info.id.user}@g.us` : null,
+    info.gid?._serialized,
+    info.gid?.user ? `${info.gid.user}@g.us` : null,
+    typeof info.id === 'string' ? info.id : null,
+    typeof info.gid === 'string' ? info.gid : null,
+  ];
+  return candidates.find((value) => typeof value === 'string' && value.endsWith('@g.us')) || null;
+}
+
+async function resolveGroups() {
+  const chats = await client.getChats();
+  const groupChats = chats.filter((chat) => chat.isGroup);
+  const resolved = {};
+  for (const [tournament, inviteCode] of Object.entries(inviteCodes)) {
+    let info = null;
+    let inviteError = null;
+    try {
+      info = await client.getInviteInfo(inviteCode);
+    } catch (error) {
+      inviteError = String(error?.message || error);
+    }
+    const id = extractGroupId(info);
+    const chat = id ? groupChats.find((item) => item.id?._serialized === id) : null;
+    resolved[tournament] = {
+      id,
+      name: chat?.name || info?.subject || info?.name || null,
+      isMember: Boolean(chat),
+      inviteError,
+    };
+  }
+  groups = resolved;
+  writeJson(groupsPath, groups);
+  return groups;
+}
+
+client.on('code', (code) => {
+  status = 'pairing';
+  pairingCode = code;
+  console.log(`Pairing code: ${code}`);
+});
+client.on('authenticated', () => {
+  status = 'authenticated';
+  pairingCode = null;
+  console.log('WhatsApp authenticated');
+});
+client.on('ready', async () => {
+  status = 'ready';
+  pairingCode = null;
+  console.log('WhatsApp ready');
+  try {
+    const resolved = await resolveGroups();
+    for (const [tournament, group] of Object.entries(resolved)) {
+      console.log(`Group ${tournament}: ${group.name || 'unresolved'} member=${group.isMember}`);
+    }
+  } catch (error) {
+    lastError = String(error?.message || error);
+    console.error('Group resolve error:', lastError);
+  }
+});
+client.on('auth_failure', (message) => {
+  status = 'auth_failure';
+  lastError = String(message);
+  console.error('Auth failure:', lastError);
+});
+client.on('disconnected', (reason) => {
+  status = 'disconnected';
+  lastError = String(reason);
+  console.error('Disconnected:', lastError);
+});
+
+function isTrustedUiRequest(req) {
+  const ip = req.socket.remoteAddress || '';
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === '172.30.32.2' || ip === '::ffff:172.30.32.2';
+}
+
+function sendJson(res, code, value) {
+  const body = JSON.stringify(value);
+  res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) });
+  res.end(body);
+}
+
+function validSignature(body) {
+  if (!options.api_secret || !body.signature) return false;
+  const timestamp = Number(body.timestamp);
+  if (!Number.isFinite(timestamp) || Math.abs(Date.now() / 1000 - timestamp) > 600) return false;
+  const canonical = `${body.tournament}\n${body.question}\n${body.idempotency_key}\n${body.timestamp}`;
+  const expected = crypto.createHmac('sha256', options.api_secret).update(canonical).digest('hex');
+  const given = Buffer.from(String(body.signature), 'utf8');
+  const wanted = Buffer.from(expected, 'utf8');
+  return given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+
+  if (req.method === 'GET' && url.pathname === '/') {
+    if (!isTrustedUiRequest(req)) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+    const groupRows = Object.entries(groups).map(([tournament, group]) =>
+      `<li><strong>${escapeHtml(tournament)}</strong>: ${escapeHtml(group.name || 'non risolto')} — membro: ${group.isMember ? 'sì' : 'no'}</li>`
+    ).join('');
+    const html = `<!doctype html><html lang="it"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Panzathinaikos WhatsApp</title>
+<style>body{font-family:system-ui,sans-serif;max-width:720px;margin:40px auto;padding:0 20px;line-height:1.5}.code{font-size:42px;font-weight:800;letter-spacing:4px}.card{border:1px solid #ccc;border-radius:16px;padding:20px}button{font-size:16px;padding:10px 16px}</style>
+<h1>Panzathinaikos WhatsApp</h1><div class="card">
+<p>Stato: <strong>${escapeHtml(status)}</strong></p>
+${pairingCode ? `<p>Codice di abbinamento:</p><div class="code">${escapeHtml(pairingCode)}</div><p>WhatsApp → Impostazioni → Dispositivi collegati → Collega un dispositivo → Collega con numero di telefono invece.</p>` : ''}
+${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
+<h2>Gruppi</h2><ul>${groupRows || '<li>Non ancora risolti</li>'}</ul>
+<form method="post" action="resolve-groups"><button type="submit">Risolvi di nuovo i gruppi</button></form>
+</div></html>`;
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+    return res.end(html);
+  }
+
+  if (req.method === 'POST' && url.pathname === '/resolve-groups') {
+    if (!isTrustedUiRequest(req)) return sendJson(res, 403, { ok: false, error: 'forbidden' });
+    if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
+    return resolveGroups()
+      .then((resolved) => sendJson(res, 200, { ok: true, groups: resolved }))
+      .catch((error) => sendJson(res, 500, { ok: false, error: String(error?.message || error) }));
+  }
+
+  if (req.method === 'POST' && url.pathname === '/poll') {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', async () => {
+      try {
+        const body = JSON.parse(raw || '{}');
+        if (!validSignature(body)) return sendJson(res, 401, { ok: false, error: 'invalid signature or timestamp' });
+        if (!inviteCodes[body.tournament]) return sendJson(res, 400, { ok: false, error: 'unknown tournament' });
+        if (!body.question || !body.idempotency_key) return sendJson(res, 400, { ok: false, error: 'missing question or idempotency_key' });
+        if (pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
+        if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
+
+        const sent = readJson(sentPath, {});
+        if (sent[body.idempotency_key]) {
+          return sendJson(res, 200, { ok: true, duplicate: true, ...sent[body.idempotency_key] });
+        }
+        if (!groups[body.tournament]?.id) await resolveGroups();
+        const group = groups[body.tournament];
+        if (!group?.id || !group.isMember) {
+          return sendJson(res, 409, { ok: false, error: 'group unresolved or account is not a member', group });
+        }
+        const message = await client.sendMessage(
+          group.id,
+          new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
+        );
+        const record = {
+          tournament: body.tournament,
+          groupName: group.name,
+          question: body.question,
+          options: pollOptions,
+          messageId: message?.id?._serialized || message?.id?.$1 || null,
+          sentAt: new Date().toISOString(),
+        };
+        sent[body.idempotency_key] = record;
+        writeJson(sentPath, sent);
+        return sendJson(res, 200, { ok: true, duplicate: false, ...record });
+      } catch (error) {
+        return sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+      }
+    });
+    return;
+  }
+
+  return sendJson(res, 404, { ok: false, error: 'not found' });
+});
+
+server.listen(3217, '0.0.0.0', () => console.log('Listening on port 3217'));
+client.initialize().catch((error) => {
+  status = 'error';
+  lastError = String(error?.message || error);
+  console.error('Initialize error:', lastError);
+});
