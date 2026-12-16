@@ -189,7 +189,8 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
         if (!validSignature(body)) return sendJson(res, 401, { ok: false, error: 'invalid signature or timestamp' });
         if (!inviteCodes[body.tournament]) return sendJson(res, 400, { ok: false, error: 'unknown tournament' });
         if (!body.question || !body.idempotency_key) return sendJson(res, 400, { ok: false, error: 'missing question or idempotency_key' });
-        if (pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
+        const isReminderMessage = String(body.idempotency_key).includes('-promemoria-');
+        if (!isReminderMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
         if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
 
         const sent = readJson(sentPath, {});
@@ -203,13 +204,16 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
         }
         const message = await client.sendMessage(
           group.id,
-          new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
+          isReminderMessage
+            ? body.question
+            : new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
         );
         const record = {
           tournament: body.tournament,
           groupName: group.name,
           question: body.question,
-          options: pollOptions,
+          kind: isReminderMessage ? 'message' : 'poll',
+          options: isReminderMessage ? [] : pollOptions,
           messageId: message?.id?._serialized || message?.id?.$1 || null,
           sentAt: new Date().toISOString(),
         };
