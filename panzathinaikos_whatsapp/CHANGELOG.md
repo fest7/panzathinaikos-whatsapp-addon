@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.3
+
+- Survive transient WhatsApp Web load errors (`Network.getResponseBody`) instead of crashing.
+- Retry WhatsApp initialization automatically with backoff after network errors or disconnects, so no manual add-on restart is needed.
+
 ## 1.0.2
 
 - Support signed match-day reminder text messages in addition to native polls.
