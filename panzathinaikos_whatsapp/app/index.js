@@ -32,6 +32,9 @@ function escapeHtml(value) {
 let status = 'starting';
 let pairingCode = null;
 let lastError = null;
+let initAttempts = 0;
+let initializing = false;
+let retryTimer = null;
 let groups = readJson(groupsPath, {});
 
 const client = new Client({
@@ -106,6 +109,8 @@ client.on('authenticated', () => {
 client.on('ready', async () => {
   status = 'ready';
   pairingCode = null;
+  lastError = null;
+  initAttempts = 0;
   console.log('WhatsApp ready');
   try {
     const resolved = await resolveGroups();
@@ -121,12 +126,62 @@ client.on('auth_failure', (message) => {
   status = 'auth_failure';
   lastError = String(message);
   console.error('Auth failure:', lastError);
+  scheduleInitialize(300000, 'auth_failure');
 });
 client.on('disconnected', (reason) => {
   status = 'disconnected';
   lastError = String(reason);
   console.error('Disconnected:', lastError);
+  // LOGOUT needs a fresh pairing; retrying would just spin on a dead session.
+  if (String(reason).toUpperCase() !== 'LOGOUT') scheduleInitialize(15000, 'disconnected');
 });
+
+// whatsapp-web.js reads the WhatsApp Web index HTML in a fire-and-forget
+// response handler; when the network changes mid-load that read rejects with
+// "Protocol error (Network.getResponseBody): No data found..." and, left
+// unhandled, crashes the whole add-on. The page itself still loads, so log
+// and carry on instead of dying. Anything else stays fatal on purpose.
+process.on('unhandledRejection', (error) => {
+  const message = String(error?.message || error);
+  if (message.includes('Network.getResponseBody')) {
+    console.error('Ignored transient WhatsApp Web load error:', message);
+    return;
+  }
+  console.error('Unhandled rejection:', message);
+  process.exit(1);
+});
+
+function scheduleInitialize(delayMs, reason) {
+  if (retryTimer || initializing || status === 'ready') return;
+  status = 'retrying';
+  console.log(`WhatsApp initialize retry in ${Math.round(delayMs / 1000)}s (${reason})`);
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    initializeWhatsApp();
+  }, delayMs);
+  retryTimer.unref?.();
+}
+
+async function initializeWhatsApp() {
+  if (initializing || status === 'ready') return;
+  initializing = true;
+  if (status !== 'pairing') status = initAttempts ? 'retrying' : 'starting';
+  try {
+    await client.initialize();
+  } catch (error) {
+    lastError = String(error?.message || error);
+    console.error('Initialize error:', lastError);
+    initAttempts += 1;
+    // Close the half-open browser so the next attempt starts clean;
+    // the LocalAuth session on disk is untouched.
+    try { await client.destroy(); } catch { /* already closed */ }
+    initializing = false;
+    const delayMs = Math.min(15000 * 2 ** (initAttempts - 1), 300000);
+    scheduleInitialize(delayMs, `initialize failed, attempt ${initAttempts}`);
+    return;
+  }
+  initializing = false;
+}
 
 function isTrustedUiRequest(req) {
   const ip = req.socket.remoteAddress || '';
@@ -231,8 +286,4 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
 });
 
 server.listen(3217, '0.0.0.0', () => console.log('Listening on port 3217'));
-client.initialize().catch((error) => {
-  status = 'error';
-  lastError = String(error?.message || error);
-  console.error('Initialize error:', lastError);
-});
+initializeWhatsApp();
