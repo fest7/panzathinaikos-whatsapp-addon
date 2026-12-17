@@ -8,6 +8,7 @@ const dataDir = process.env.DATA_DIR || '/data';
 const optionsPath = path.join(dataDir, 'options.json');
 const groupsPath = path.join(dataDir, 'groups.json');
 const sentPath = path.join(dataDir, 'sent.json');
+const pollVotesPath = path.join(dataDir, 'poll-votes.json');
 fs.mkdirSync(dataDir, { recursive: true });
 
 const options = JSON.parse(fs.readFileSync(optionsPath, 'utf8'));
@@ -38,6 +39,7 @@ let initAttempts = 0;
 let initializing = false;
 let retryTimer = null;
 let groups = readJson(groupsPath, {});
+let latestPollVotes = readJson(pollVotesPath, null);
 
 const client = new Client({
   authStrategy: new LocalAuth({
@@ -189,6 +191,97 @@ async function initializeWhatsApp() {
   initializing = false;
 }
 
+function digitsOnly(value) {
+  return String(value || '').replace(/\D/g, '');
+}
+
+function voterIdString(voter) {
+  if (typeof voter === 'string') return voter;
+  return voter?._serialized || voter?.$1 || (voter?.user ? `${voter.user}@${voter.server || 'c.us'}` : '');
+}
+
+async function publishPollVotesToHomeAssistant(result) {
+  const token = process.env.SUPERVISOR_TOKEN;
+  if (!token) throw new Error('SUPERVISOR_TOKEN not available');
+  const response = await fetch('http://supervisor/core/api/states/sensor.panzathinaikos_poll_votes', {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      state: String(result.voters.length),
+      attributes: {
+        friendly_name: 'Panzathinaikos voti sondaggio',
+        icon: 'mdi:vote',
+        tournament: result.tournament,
+        poll_key: result.pollKey,
+        poll_question: result.pollQuestion,
+        option: result.option,
+        voters: result.voters,
+        voter_names: result.voters.map((voter) => voter.name),
+        total_votes: result.totalVotes,
+        request_key: result.requestKey,
+        updated_at: result.updatedAt,
+      },
+    }),
+  });
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '');
+    throw new Error(`Home Assistant state update failed: ${response.status} ${detail.slice(0, 200)}`);
+  }
+}
+
+async function readPollVotes(body, pollKey) {
+  const sent = readJson(sentPath, {});
+  const record = sent[pollKey];
+  if (!record) throw new Error(`poll not found: ${pollKey}`);
+  if (record.kind !== 'poll' || !record.messageId) throw new Error(`poll message id not available: ${pollKey}`);
+  if (record.tournament !== body.tournament) throw new Error('poll tournament mismatch');
+
+  const option = pollOptions[0] || 'Ci sono';
+  const votes = await client.getPollVotes(record.messageId);
+  const ownerNumber = digitsOnly(options.phone_number);
+  const selected = votes.filter((vote) => (vote.selectedOptions || []).some((selectedOption) =>
+    selectedOption.name === option || (selectedOption.name == null && selectedOption.localId === 0)
+  ));
+
+  const voters = [];
+  for (const vote of selected) {
+    const voterId = voterIdString(vote.voter);
+    let contact = null;
+    try {
+      contact = voterId ? await client.getContactById(voterId) : null;
+    } catch {
+      contact = null;
+    }
+    const number = digitsOnly(contact?.number || voterId.split('@')[0]);
+    if (ownerNumber && number === ownerNumber) continue;
+    const name = contact?.name || contact?.pushname || contact?.shortName
+      || (number ? `Sconosciuto (…${number.slice(-4)})` : 'Sconosciuto');
+    voters.push({
+      name,
+      interactedAtTs: Number(vote.interractedAtTs || 0) || null,
+    });
+  }
+  voters.sort((a, b) => (a.interactedAtTs || 0) - (b.interactedAtTs || 0) || a.name.localeCompare(b.name, 'it'));
+
+  const result = {
+    tournament: body.tournament,
+    pollKey,
+    pollQuestion: record.question,
+    option,
+    voters,
+    totalVotes: votes.length,
+    requestKey: body.idempotency_key,
+    updatedAt: new Date().toISOString(),
+  };
+  latestPollVotes = result;
+  writeJson(pollVotesPath, result);
+  await publishPollVotesToHomeAssistant(result);
+  return result;
+}
+
 function isTrustedUiRequest(req) {
   const ip = req.socket.remoteAddress || '';
   return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1' || ip === '172.30.32.2' || ip === '::ffff:172.30.32.2';
@@ -227,6 +320,7 @@ const server = http.createServer((req, res) => {
 ${pairingCode ? `<p>Codice di abbinamento:</p><div class="code">${escapeHtml(pairingCode)}</div><p>WhatsApp → Impostazioni → Dispositivi collegati → Collega un dispositivo → Collega con numero di telefono invece.</p>` : ''}
 ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
 <h2>Gruppi</h2><ul>${groupRows || '<li>Non ancora risolti</li>'}</ul>
+${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.pollQuestion)}<br>Opzione: <strong>${escapeHtml(latestPollVotes.option)}</strong> — ${latestPollVotes.voters.length} votanti</p><ol>${latestPollVotes.voters.map((voter) => `<li>${escapeHtml(voter.name)}</li>`).join('')}</ol>` : ''}
 <form method="post" action="resolve-groups"><button type="submit">Risolvi di nuovo i gruppi</button></form>
 </div></html>`;
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
@@ -256,6 +350,14 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
           || String(body.idempotency_key).includes('-messaggio-');
         if (!isTextMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
         if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
+
+        const pollVotesPrefix = '__POLL_VOTES__:';
+        if (String(body.question).startsWith(pollVotesPrefix)) {
+          const pollKey = String(body.question).slice(pollVotesPrefix.length);
+          if (!pollKey) return sendJson(res, 400, { ok: false, error: 'missing poll key' });
+          const result = await readPollVotes(body, pollKey);
+          return sendJson(res, 200, { ok: true, kind: 'poll_votes', ...result });
+        }
 
         const sent = readJson(sentPath, {});
         if (sent[body.idempotency_key]) {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.2.0
+
+- Read voters who selected the first poll option for a previously sent native poll.
+- Publish the voter list to Home Assistant as `sensor.panzathinaikos_poll_votes` through the Supervisor Core API proxy.
+- Exclude the configured account owner from the published voter list.
+
 ## 1.1.0
 
 - Add optional Panza News and Panza Quote WhatsApp group destinations.

@@ -1,6 +1,6 @@
 name: Panzathinaikos WhatsApp
-description: Crea sondaggi e invia messaggi WhatsApp nei gruppi Panzathinaikos
-version: "1.1.0"
+description: Crea sondaggi, invia messaggi e legge i voti WhatsApp nei gruppi Panzathinaikos
+version: "1.2.0"
 slug: panzathinaikos_whatsapp
 url: https://github.com/fest7/panzathinaikos-whatsapp-addon
 image: ghcr.io/fest7/panzathinaikos-whatsapp-{arch}
@@ -9,6 +9,7 @@ arch:
 startup: application
 boot: auto
 init: false
+homeassistant_api: true
 ingress: true
 ingress_port: 3217
 panel_icon: mdi:whatsapp
