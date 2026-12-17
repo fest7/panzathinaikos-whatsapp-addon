@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.0
+
+- Send signed PNG images with an optional caption to the configured WhatsApp groups.
+- Validate image payloads and avoid storing image data in the sent-message registry.
+
 ## 1.2.0
 
 - Read voters who selected the first poll option for a previously sent native poll.

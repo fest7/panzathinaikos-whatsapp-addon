@@ -2,7 +2,7 @@ const fs = require('fs');
 const path = require('path');
 const http = require('http');
 const crypto = require('crypto');
-const { Client, LocalAuth, Poll } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageMedia, Poll } = require('whatsapp-web.js');
 
 const dataDir = process.env.DATA_DIR || '/data';
 const optionsPath = path.join(dataDir, 'options.json');
@@ -304,6 +304,25 @@ function validSignature(body) {
   return given.length === wanted.length && crypto.timingSafeEqual(given, wanted);
 }
 
+function parseImagePayload(question) {
+  const prefix = '__IMAGE_PNG_BASE64__:';
+  if (!String(question).startsWith(prefix)) return null;
+  const rest = String(question).slice(prefix.length);
+  const captionMarker = '\n__CAPTION__:';
+  const markerIndex = rest.indexOf(captionMarker);
+  const data = (markerIndex >= 0 ? rest.slice(0, markerIndex) : rest).trim();
+  const caption = markerIndex >= 0 ? rest.slice(markerIndex + captionMarker.length).trim() : '';
+  if (!data || data.length > 3_000_000 || !/^[A-Za-z0-9+/=]+$/.test(data)) {
+    throw new Error('invalid image payload');
+  }
+  const bytes = Buffer.from(data, 'base64');
+  const pngSignature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  if (bytes.length < pngSignature.length || !bytes.subarray(0, pngSignature.length).equals(pngSignature)) {
+    throw new Error('image payload is not PNG');
+  }
+  return { data, caption, byteLength: bytes.length };
+}
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
 
@@ -337,7 +356,10 @@ ${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.p
 
   if (req.method === 'POST' && url.pathname === '/poll') {
     let raw = '';
-    req.on('data', (chunk) => { raw += chunk; });
+    req.on('data', (chunk) => {
+      raw += chunk;
+      if (raw.length > 4_000_000) req.destroy(new Error('request too large'));
+    });
     req.on('end', async () => {
       try {
         const body = JSON.parse(raw || '{}');
@@ -345,10 +367,11 @@ ${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.p
         if (!Object.hasOwn(inviteCodes, body.tournament)) return sendJson(res, 400, { ok: false, error: 'unknown destination' });
         if (!inviteCodes[body.tournament]) return sendJson(res, 409, { ok: false, error: 'destination invite code not configured' });
         if (!body.question || !body.idempotency_key) return sendJson(res, 400, { ok: false, error: 'missing question or idempotency_key' });
-        const isTextMessage = ['panzanews', 'panzaquote'].includes(body.tournament)
+        const imagePayload = parseImagePayload(body.question);
+        const isTextMessage = !imagePayload && (['panzanews', 'panzaquote'].includes(body.tournament)
           || String(body.idempotency_key).includes('-promemoria-')
-          || String(body.idempotency_key).includes('-messaggio-');
-        if (!isTextMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
+          || String(body.idempotency_key).includes('-messaggio-'));
+        if (!imagePayload && !isTextMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
         if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
 
         const pollVotesPrefix = '__POLL_VOTES__:';
@@ -368,18 +391,25 @@ ${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.p
         if (!group?.id || !group.isMember) {
           return sendJson(res, 409, { ok: false, error: 'group unresolved or account is not a member', group });
         }
-        const message = await client.sendMessage(
-          group.id,
-          isTextMessage
-            ? body.question
-            : new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
-        );
+        const message = imagePayload
+          ? await client.sendMessage(
+            group.id,
+            new MessageMedia('image/png', imagePayload.data, 'classifica.png'),
+            imagePayload.caption ? { caption: imagePayload.caption } : {},
+          )
+          : await client.sendMessage(
+            group.id,
+            isTextMessage
+              ? body.question
+              : new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
+          );
         const record = {
           tournament: body.tournament,
           groupName: group.name,
-          question: body.question,
-          kind: isTextMessage ? 'message' : 'poll',
-          options: isTextMessage ? [] : pollOptions,
+          question: imagePayload ? imagePayload.caption : body.question,
+          kind: imagePayload ? 'image' : (isTextMessage ? 'message' : 'poll'),
+          options: imagePayload || isTextMessage ? [] : pollOptions,
+          imageByteLength: imagePayload?.byteLength || null,
           messageId: message?.id?._serialized || message?.id?.$1 || null,
           sentAt: new Date().toISOString(),
         };
