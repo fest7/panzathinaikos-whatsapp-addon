@@ -1,6 +1,6 @@
 name: Panzathinaikos WhatsApp
-description: Crea sondaggi WhatsApp nativi nei gruppi Terni League e Copa Facil
-version: "1.0.3"
+description: Crea sondaggi e invia messaggi WhatsApp nei gruppi Panzathinaikos
+version: "1.1.0"
 slug: panzathinaikos_whatsapp
 url: https://github.com/fest7/panzathinaikos-whatsapp-addon
 image: ghcr.io/fest7/panzathinaikos-whatsapp-{arch}
@@ -21,6 +21,8 @@ options:
   phone_number: ""
   terni_league_invite_code: ""
   copa_facil_invite_code: ""
+  panzanews_invite_code: ""
+  panzaquote_invite_code: ""
   api_secret: ""
   poll_option_1: "Ci sono"
   poll_option_2: "Non ci sono"
@@ -29,6 +31,8 @@ schema:
   phone_number: str
   terni_league_invite_code: password
   copa_facil_invite_code: password
+  panzanews_invite_code: password?
+  panzaquote_invite_code: password?
   api_secret: password
   poll_option_1: str
   poll_option_2: str

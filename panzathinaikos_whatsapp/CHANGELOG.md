@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.0
+
+- Add optional Panza News and Panza Quote WhatsApp group destinations.
+- Send signed text messages to the news and quotes groups while keeping native polls for Terni League and Copa Facil.
+
 ## 1.0.3
 
 - Survive transient WhatsApp Web load errors (`Network.getResponseBody`) instead of crashing.

@@ -14,6 +14,8 @@ const options = JSON.parse(fs.readFileSync(optionsPath, 'utf8'));
 const inviteCodes = {
   'terni-league': options.terni_league_invite_code,
   'copa-facil': options.copa_facil_invite_code,
+  'panzanews': options.panzanews_invite_code,
+  'panzaquote': options.panzaquote_invite_code,
 };
 const pollOptions = [options.poll_option_1, options.poll_option_2, options.poll_option_3].filter(Boolean);
 
@@ -77,6 +79,10 @@ async function resolveGroups() {
   for (const [tournament, inviteCode] of Object.entries(inviteCodes)) {
     let info = null;
     let inviteError = null;
+    if (!inviteCode) {
+      resolved[tournament] = { id: null, name: null, isMember: false, inviteError: 'invite code not configured' };
+      continue;
+    }
     try {
       info = await client.getInviteInfo(inviteCode);
     } catch (error) {
@@ -242,10 +248,13 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
       try {
         const body = JSON.parse(raw || '{}');
         if (!validSignature(body)) return sendJson(res, 401, { ok: false, error: 'invalid signature or timestamp' });
-        if (!inviteCodes[body.tournament]) return sendJson(res, 400, { ok: false, error: 'unknown tournament' });
+        if (!Object.hasOwn(inviteCodes, body.tournament)) return sendJson(res, 400, { ok: false, error: 'unknown destination' });
+        if (!inviteCodes[body.tournament]) return sendJson(res, 409, { ok: false, error: 'destination invite code not configured' });
         if (!body.question || !body.idempotency_key) return sendJson(res, 400, { ok: false, error: 'missing question or idempotency_key' });
-        const isReminderMessage = String(body.idempotency_key).includes('-promemoria-');
-        if (!isReminderMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
+        const isTextMessage = ['panzanews', 'panzaquote'].includes(body.tournament)
+          || String(body.idempotency_key).includes('-promemoria-')
+          || String(body.idempotency_key).includes('-messaggio-');
+        if (!isTextMessage && pollOptions.length < 2) return sendJson(res, 500, { ok: false, error: 'poll options not configured' });
         if (status !== 'ready') return sendJson(res, 409, { ok: false, error: `not ready: ${status}` });
 
         const sent = readJson(sentPath, {});
@@ -259,7 +268,7 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
         }
         const message = await client.sendMessage(
           group.id,
-          isReminderMessage
+          isTextMessage
             ? body.question
             : new Poll(body.question, pollOptions, { allowMultipleAnswers: false }),
         );
@@ -267,8 +276,8 @@ ${lastError ? `<p>Ultimo errore: ${escapeHtml(lastError)}</p>` : ''}
           tournament: body.tournament,
           groupName: group.name,
           question: body.question,
-          kind: isReminderMessage ? 'message' : 'poll',
-          options: isReminderMessage ? [] : pollOptions,
+          kind: isTextMessage ? 'message' : 'poll',
+          options: isTextMessage ? [] : pollOptions,
           messageId: message?.id?._serialized || message?.id?.$1 || null,
           sentAt: new Date().toISOString(),
         };
