@@ -1,6 +1,6 @@
 name: Panzathinaikos WhatsApp
 description: Crea sondaggi, invia messaggi e immagini e legge i voti WhatsApp nei gruppi Panzathinaikos
-version: "1.3.0"
+version: "1.3.1"
 slug: panzathinaikos_whatsapp
 url: https://github.com/fest7/panzathinaikos-whatsapp-addon
 image: ghcr.io/fest7/panzathinaikos-whatsapp-{arch}

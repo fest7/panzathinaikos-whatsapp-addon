@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.3.1
+
+- Recover a poll created before the add-on migration by finding it in the tournament group history when its local registry record is missing.
+- Log poll request errors in the add-on log and status page.
+
 ## 1.3.0
 
 - Send signed PNG images with an optional caption to the configured WhatsApp groups.

@@ -9,6 +9,7 @@ const optionsPath = path.join(dataDir, 'options.json');
 const groupsPath = path.join(dataDir, 'groups.json');
 const sentPath = path.join(dataDir, 'sent.json');
 const pollVotesPath = path.join(dataDir, 'poll-votes.json');
+const imageChunksPath = path.join(dataDir, 'image-chunks.json');
 fs.mkdirSync(dataDir, { recursive: true });
 
 const options = JSON.parse(fs.readFileSync(optionsPath, 'utf8'));
@@ -232,12 +233,39 @@ async function publishPollVotesToHomeAssistant(result) {
   }
 }
 
-async function readPollVotes(body, pollKey) {
+async function recoverPollRecord(body, pollKey, pollQuestion) {
+  if (!groups[body.tournament]?.id) await resolveGroups();
+  const group = groups[body.tournament];
+  if (!group?.id || !group.isMember) throw new Error('poll group unresolved or account is not a member');
+  const chat = await client.getChatById(group.id);
+  const messages = await chat.fetchMessages({ limit: 200, fromMe: true });
+  const polls = messages.filter((message) => message.type === 'poll_creation'
+    && (!pollQuestion || message.pollName === pollQuestion));
+  const message = polls.sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0))[0];
+  if (!message) throw new Error(`poll not found in group history: ${pollKey}`);
+  const record = {
+    tournament: body.tournament,
+    groupName: group.name,
+    question: message.pollName || pollQuestion || '',
+    kind: 'poll',
+    options: pollOptions,
+    messageId: message.id?._serialized || message.id?.$1 || null,
+    sentAt: message.timestamp ? new Date(Number(message.timestamp) * 1000).toISOString() : null,
+    recovered: true,
+  };
+  if (!record.messageId) throw new Error(`poll message id not available: ${pollKey}`);
   const sent = readJson(sentPath, {});
-  const record = sent[pollKey];
-  if (!record) throw new Error(`poll not found: ${pollKey}`);
-  if (record.kind !== 'poll' || !record.messageId) throw new Error(`poll message id not available: ${pollKey}`);
-  if (record.tournament !== body.tournament) throw new Error('poll tournament mismatch');
+  sent[pollKey] = record;
+  writeJson(sentPath, sent);
+  return record;
+}
+
+async function readPollVotes(body, pollKey, pollQuestion) {
+  const sent = readJson(sentPath, {});
+  let record = sent[pollKey];
+  if (!record || record.kind !== 'poll' || !record.messageId || record.tournament !== body.tournament) {
+    record = await recoverPollRecord(body, pollKey, pollQuestion);
+  }
 
   const option = pollOptions[0] || 'Ci sono';
   const votes = await client.getPollVotes(record.messageId);
@@ -376,9 +404,13 @@ ${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.p
 
         const pollVotesPrefix = '__POLL_VOTES__:';
         if (String(body.question).startsWith(pollVotesPrefix)) {
-          const pollKey = String(body.question).slice(pollVotesPrefix.length);
+          const rest = String(body.question).slice(pollVotesPrefix.length);
+          const questionMarker = '\n__POLL_QUESTION__:';
+          const markerIndex = rest.indexOf(questionMarker);
+          const pollKey = (markerIndex >= 0 ? rest.slice(0, markerIndex) : rest).trim();
+          const pollQuestion = markerIndex >= 0 ? rest.slice(markerIndex + questionMarker.length).trim() : '';
           if (!pollKey) return sendJson(res, 400, { ok: false, error: 'missing poll key' });
-          const result = await readPollVotes(body, pollKey);
+          const result = await readPollVotes(body, pollKey, pollQuestion);
           return sendJson(res, 200, { ok: true, kind: 'poll_votes', ...result });
         }
 
@@ -417,7 +449,9 @@ ${latestPollVotes ? `<h2>Ultimi voti letti</h2><p>${escapeHtml(latestPollVotes.p
         writeJson(sentPath, sent);
         return sendJson(res, 200, { ok: true, duplicate: false, ...record });
       } catch (error) {
-        return sendJson(res, 500, { ok: false, error: String(error?.message || error) });
+        lastError = String(error?.message || error);
+        console.error('Poll request error:', lastError);
+        return sendJson(res, 500, { ok: false, error: lastError });
       }
     });
     return;
